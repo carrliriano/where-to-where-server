@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: where-to-where
+    env: python
+    plan: free
+    buildCommand: "true"
+    startCommand: "python server.py"
+    envVars:
+      - key: TMDB_API_KEY
+        sync: false
