@@ -8,3 +8,5 @@ services:
     envVars:
       - key: TMDB_API_KEY
         sync: false
+      - key: MOTN_API_KEY
+        sync: false

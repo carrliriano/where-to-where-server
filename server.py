@@ -2,20 +2,73 @@
 """Where to Where — public server (Render free tier).
 
 Endpoints:
-  GET /health                 -> {"ok": true}
-  GET /search?q=...           -> live TMDB search (any title)
-  GET /providers/<type>/<id>  -> live TMDB watch providers, every country
-  GET /catalog                -> pointer (catalog lives in the app build)
+  GET /health                   -> {"ok": true, ...}
+  GET /search?q=...             -> live TMDB search (any title)
+  GET /providers/<type>/<id>    -> live TMDB watch providers, every country
+  GET /crosscheck/<type>/<id>   -> Streaming Availability (Movie of the Night)
+                                   for the same title, slimmed, so the app can
+                                   merge it with the TMDB table and flag where
+                                   the two sources disagree
+  GET /catalog                  -> pointer (catalog lives in the app build)
 
-The TMDB API key comes from the TMDB_API_KEY environment variable,
-set in the host's dashboard. It is never in this code or the repo.
+Keys come from environment variables set in the host's dashboard.
+They are never in this code or the repo:
+  TMDB_API_KEY   - TMDB (required for /search and /providers)
+  MOTN_API_KEY   - Streaming Availability direct key (developers.movieofthenight.com)
+  RAPIDAPI_KEY   - optional alternative: Streaming Availability via RapidAPI
+Cross-check results are cached (memory + a JSON file) for days at a time
+so the free MOTN quota (1,000 calls/month) is spent once per title,
+not once per view.
 """
-import json, os, sys, urllib.parse, urllib.request
+import json, os, sys, threading, time, urllib.parse, urllib.request, urllib.error
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = "https://api.themoviedb.org/3"
 KEY = os.environ.get("TMDB_API_KEY", "")
+MOTN_KEY = os.environ.get("MOTN_API_KEY", "")
+RAPIDAPI_KEY = os.environ.get("RAPIDAPI_KEY", "")
 PORT = int(os.environ.get("PORT", "10000"))
+
+MOTN_DIRECT = "https://api.movieofthenight.com/v4"
+MOTN_RAPID = "https://streaming-availability.p.rapidapi.com"
+
+CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "xcheck_cache.json")
+CACHE_TTL_FOUND = 7 * 24 * 3600      # a title MOTN lists: re-check weekly
+CACHE_TTL_MISSING = 3 * 24 * 3600    # a title MOTN does not list: retry sooner
+_cache_lock = threading.Lock()
+_cache = None  # lazily loaded dict: "movie/238" -> {at, ttl, payload}
+
+
+def _cache_load():
+    global _cache
+    if _cache is None:
+        try:
+            with open(CACHE_FILE, encoding="utf-8") as f:
+                _cache = json.load(f)
+        except Exception:
+            _cache = {}
+    return _cache
+
+
+def _cache_get(key):
+    with _cache_lock:
+        ent = _cache_load().get(key)
+        if ent and time.time() - ent.get("at", 0) < ent.get("ttl", 0):
+            return ent["payload"]
+    return None
+
+
+def _cache_put(key, payload, ttl):
+    with _cache_lock:
+        _cache_load()[key] = {"at": time.time(), "ttl": ttl, "payload": payload}
+        try:
+            with open(CACHE_FILE, "w", encoding="utf-8") as f:
+                json.dump(_cache, f)
+        except Exception:
+            pass  # ephemeral filesystem: the in-memory copy still helps
+
 
 def tmdb(path, params=None):
     url = BASE + path + "?api_key=" + urllib.parse.quote(KEY)
@@ -24,6 +77,7 @@ def tmdb(path, params=None):
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read().decode())
+
 
 def slim(r, media_type=None):
     return {
@@ -35,6 +89,99 @@ def slim(r, media_type=None):
         "overview": (r.get("overview") or "")[:400],
         "poster": ("https://image.tmdb.org/t/p/w342" + r["poster_path"]) if r.get("poster_path") else None,
     }
+
+
+def motn_configured():
+    return bool(MOTN_KEY or RAPIDAPI_KEY)
+
+
+def motn_get_show(imdb_id):
+    """One Streaming Availability lookup. Returns the raw show dict,
+    None when MOTN has no such title (404), and raises on other errors."""
+    if MOTN_KEY:
+        url = MOTN_DIRECT + "/shows/" + urllib.parse.quote(imdb_id, safe="")
+        headers = {"X-API-Key": MOTN_KEY, "Accept": "application/json"}
+    else:
+        url = MOTN_RAPID + "/shows/" + urllib.parse.quote(imdb_id, safe="")
+        headers = {"X-RapidAPI-Key": RAPIDAPI_KEY,
+                   "X-RapidAPI-Host": "streaming-availability.p.rapidapi.com",
+                   "Accept": "application/json"}
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+def slim_motn(show):
+    """Reduce a MOTN show to what the app merges: per country (upper-case
+    code), the list of options with service, way, deep link and price."""
+    out = {"title": show.get("title"), "year": show.get("releaseYear")}
+    options = {}
+    for cc, lst in (show.get("streamingOptions") or {}).items():
+        arr = []
+        for o in lst or []:
+            svc = o.get("service") or {}
+            price = o.get("price") or {}
+            entry = {
+                "service": svc.get("name"),
+                "service_id": svc.get("id"),
+                "type": o.get("type"),
+                "link": o.get("link"),
+                "quality": o.get("quality"),
+                "price": ({"amount": price.get("amount"),
+                           "currency": price.get("currency"),
+                           "formatted": price.get("formatted")} if price else None),
+                "expiresSoon": bool(o.get("expiresSoon")),
+            }
+            if o.get("addon"):
+                entry["addon"] = (o.get("addon") or {}).get("name")
+            if entry["service"] or entry.get("addon"):
+                arr.append(entry)
+        if arr:
+            options[cc.upper()] = arr
+    out["options"] = options
+    return out
+
+
+def crosscheck(media_type, tmdb_id):
+    """Build the /crosscheck payload for one title (cached)."""
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    base = {"id": int(tmdb_id), "type": media_type}
+    if not motn_configured():
+        return {**base, "configured": False, "motn": None}
+    cache_key = media_type + "/" + str(tmdb_id)
+    hit = _cache_get(cache_key)
+    if hit is not None:
+        return {**hit, "cached": True}
+    payload = {**base, "configured": True, "motn": None, "fetched_at": now}
+    try:
+        ext = tmdb("/" + media_type + "/" + str(tmdb_id) + "/external_ids")
+        imdb_id = ext.get("imdb_id")
+    except Exception:
+        imdb_id = None
+    if not imdb_id:
+        payload["reason"] = "no-imdb-id"
+        _cache_put(cache_key, payload, CACHE_TTL_MISSING)
+        return payload
+    try:
+        show = motn_get_show(imdb_id)
+    except Exception as e:
+        # Quota, bad key, MOTN outage: report it, never cache it, so the
+        # next open retries instead of pinning a failure for days.
+        return {**base, "configured": True, "motn": None,
+                "reason": "error", "error": str(e)[:200], "fetched_at": now}
+    if show is None:
+        payload["reason"] = "not-listed"
+        _cache_put(cache_key, payload, CACHE_TTL_MISSING)
+        return payload
+    payload["motn"] = slim_motn(show)
+    _cache_put(cache_key, payload, CACHE_TTL_FOUND)
+    return payload
+
 
 class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, status=200):
@@ -51,7 +198,9 @@ class Handler(BaseHTTPRequestHandler):
         parts = [p for p in parsed.path.split("/") if p]
         try:
             if parsed.path == "/health":
-                self._json({"ok": True, "service": "where-to-where", "key_set": bool(KEY)})
+                self._json({"ok": True, "service": "where-to-where",
+                            "key_set": bool(KEY),
+                            "motn_configured": motn_configured()})
             elif parsed.path == "/search":
                 q = urllib.parse.parse_qs(parsed.query).get("q", [""])[0]
                 if not q:
@@ -70,6 +219,8 @@ class Handler(BaseHTTPRequestHandler):
                     if entry:
                         regions[region] = entry
                 self._json({"id": int(parts[2]), "type": parts[1], "regions": regions})
+            elif len(parts) == 3 and parts[0] == "crosscheck" and parts[1] in ("movie", "tv"):
+                self._json(crosscheck(parts[1], parts[2]))
             else:
                 self._json({"error": "not found"}, 404)
         except Exception as e:
