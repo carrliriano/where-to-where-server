@@ -37,8 +37,25 @@ CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "xcheck_cache.json")
 CACHE_TTL_FOUND = 7 * 24 * 3600      # a title MOTN lists: re-check weekly
 CACHE_TTL_MISSING = 3 * 24 * 3600    # a title MOTN does not list: retry sooner
+# Hard cap on cached titles. The free instance has 512 MB and, kept warm,
+# can run for weeks; an unbounded cache grew until Render force-restarted
+# the service for exceeding its memory limit (Dec 13, 2026). Expired
+# entries are pruned on load and on every put, and once the cap is hit the
+# oldest entries are evicted first.
+CACHE_MAX_ENTRIES = 500
 _cache_lock = threading.Lock()
 _cache = None  # lazily loaded dict: "movie/238" -> {at, ttl, payload}
+
+
+def _cache_prune(cache, now):
+    """Drop expired entries, then evict oldest until within the cap."""
+    for k in [k for k, e in cache.items()
+              if now - e.get("at", 0) >= e.get("ttl", 0)]:
+        del cache[k]
+    overflow = len(cache) - CACHE_MAX_ENTRIES
+    if overflow > 0:
+        for k in sorted(cache, key=lambda k: cache[k].get("at", 0))[:overflow]:
+            del cache[k]
 
 
 def _cache_load():
@@ -49,6 +66,7 @@ def _cache_load():
                 _cache = json.load(f)
         except Exception:
             _cache = {}
+        _cache_prune(_cache, time.time())
     return _cache
 
 
@@ -62,10 +80,12 @@ def _cache_get(key):
 
 def _cache_put(key, payload, ttl):
     with _cache_lock:
-        _cache_load()[key] = {"at": time.time(), "ttl": ttl, "payload": payload}
+        cache = _cache_load()
+        cache[key] = {"at": time.time(), "ttl": ttl, "payload": payload}
+        _cache_prune(cache, time.time())
         try:
             with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                json.dump(_cache, f)
+                json.dump(cache, f)
         except Exception:
             pass  # ephemeral filesystem: the in-memory copy still helps
 
