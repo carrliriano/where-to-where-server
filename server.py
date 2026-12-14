@@ -245,7 +245,13 @@ def person_search(q):
         return out
     data = tmdb("/search/person", {"query": q})
     people, results, seen = [], [], set()
-    for p in [x for x in data.get("results", []) if x.get("id")][:3]:
+    unique_people, seen_people = [], set()
+    for x in data.get("results", []):
+        # TMDB's person search can repeat the same person; dedupe by id.
+        if x.get("id") and x["id"] not in seen_people:
+            seen_people.add(x["id"])
+            unique_people.append(x)
+    for p in unique_people[:3]:
         people.append({
             "id": p["id"], "name": p.get("name"),
             "photo": ("https://image.tmdb.org/t/p/w185" + p["profile_path"])
@@ -254,6 +260,11 @@ def person_search(q):
         cred = tmdb("/person/%d/combined_credits" % p["id"])
         credits = {}
         for c in cred.get("cast", []):
+            # Skip talk-show / red-carpet "Self" appearances: they swamp
+            # an actor's real filmography in popularity order.
+            ch = (c.get("character") or "").strip().lower()
+            if ch in ("self", "himself", "herself") or ch.startswith(("self ", "self -", "himself ", "herself ")):
+                continue
             credits[(c.get("media_type"), c.get("id"))] = ("cast", c)
         for c in cred.get("crew", []):
             if c.get("job") == "Director":
@@ -265,6 +276,7 @@ def person_search(q):
             item = slim(c, mt)
             item["role"] = role
             item["person"] = p.get("name")
+            item["person_id"] = p["id"]
             item["_pop"] = c.get("popularity") or 0
             results.append(item)
     results.sort(key=lambda r: -r["_pop"])
