@@ -237,7 +237,7 @@ def person_search(q):
     and "person" (the matched name), so the client can group by
     person and label the role.
     """
-    key = "person/" + " ".join(q.lower().split())
+    key = "person2/" + " ".join(q.lower().split())
     hit = _cache_get(key)
     if hit is not None:
         out = dict(hit)
@@ -251,12 +251,13 @@ def person_search(q):
         if x.get("id") and x["id"] not in seen_people:
             seen_people.add(x["id"])
             unique_people.append(x)
-    for p in unique_people[:3]:
-        people.append({
-            "id": p["id"], "name": p.get("name"),
-            "photo": ("https://image.tmdb.org/t/p/w185" + p["profile_path"])
-                     if p.get("profile_path") else None,
-        })
+    # TMDB also carries duplicate person records (same name, different
+    # id, no credits). Rank by popularity so the real record leads, and
+    # list only people who actually contribute titles.
+    unique_people.sort(key=lambda x: -(x.get("popularity") or 0))
+    for p in unique_people:
+        if len(people) >= 3:
+            break
         cred = tmdb("/person/%d/combined_credits" % p["id"])
         credits = {}
         for c in cred.get("cast", []):
@@ -269,6 +270,7 @@ def person_search(q):
         for c in cred.get("crew", []):
             if c.get("job") == "Director":
                 credits[(c.get("media_type"), c.get("id"))] = ("director", c)
+        mine = []
         for (mt, tid), (role, c) in credits.items():
             if mt not in ("movie", "tv") or not tid or (mt, tid) in seen:
                 continue
@@ -278,7 +280,14 @@ def person_search(q):
             item["person"] = p.get("name")
             item["person_id"] = p["id"]
             item["_pop"] = c.get("popularity") or 0
-            results.append(item)
+            mine.append(item)
+        if mine:
+            people.append({
+                "id": p["id"], "name": p.get("name"),
+                "photo": ("https://image.tmdb.org/t/p/w185" + p["profile_path"])
+                         if p.get("profile_path") else None,
+            })
+            results.extend(mine)
     results.sort(key=lambda r: -r["_pop"])
     results = results[:24]
     for r in results:
