@@ -37,25 +37,41 @@ CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "xcheck_cache.json")
 CACHE_TTL_FOUND = 7 * 24 * 3600      # a title MOTN lists: re-check weekly
 CACHE_TTL_MISSING = 3 * 24 * 3600    # a title MOTN does not list: retry sooner
-# Hard cap on cached titles. The free instance has 512 MB and, kept warm,
+# Hard caps on the cache. The free instance has 512 MB and, kept warm,
 # can run for weeks; an unbounded cache grew until Render force-restarted
-# the service for exceeding its memory limit (Dec 13, 2026). Expired
-# entries are pruned on load and on every put, and once the cap is hit the
-# oldest entries are evicted first.
+# the service for exceeding its memory limit (Dec 13, 2026). A 500-entry
+# count cap (added that day) was NOT enough: payloads run 20-100+ KB of
+# JSON each, and as Python objects they weigh several times more, so 500
+# entries could still fill the instance (second alert Dec 14). The binding
+# limit is therefore a byte budget on the serialized payloads; the entry
+# cap stays as a backstop. Expired entries are pruned on load and on
+# every put, and the oldest entries are evicted first.
 CACHE_MAX_ENTRIES = 500
+CACHE_MAX_BYTES = 24 * 1024 * 1024  # total serialized payload budget
 _cache_lock = threading.Lock()
-_cache = None  # lazily loaded dict: "movie/238" -> {at, ttl, payload}
+_cache = None  # lazily loaded dict: "movie/238" -> {at, ttl, n, payload}
+_last_write = 0.0  # last cache-file persist (debounced; see _cache_put)
+
+
+def _entry_bytes(ent):
+    n = ent.get("n")
+    if n is None:
+        n = len(json.dumps(ent.get("payload")).encode("utf-8"))
+        ent["n"] = n
+    return n
 
 
 def _cache_prune(cache, now):
-    """Drop expired entries, then evict oldest until within the cap."""
+    """Drop expired entries, then evict oldest until within both caps."""
     for k in [k for k, e in cache.items()
               if now - e.get("at", 0) >= e.get("ttl", 0)]:
         del cache[k]
-    overflow = len(cache) - CACHE_MAX_ENTRIES
-    if overflow > 0:
-        for k in sorted(cache, key=lambda k: cache[k].get("at", 0))[:overflow]:
-            del cache[k]
+    total = sum(_entry_bytes(e) for e in cache.values())
+    for k in sorted(cache, key=lambda k: cache[k].get("at", 0)):
+        if len(cache) <= CACHE_MAX_ENTRIES and total <= CACHE_MAX_BYTES:
+            break
+        total -= _entry_bytes(cache[k])
+        del cache[k]
 
 
 def _cache_load():
@@ -79,15 +95,24 @@ def _cache_get(key):
 
 
 def _cache_put(key, payload, ttl):
+    global _last_write
     with _cache_lock:
         cache = _cache_load()
-        cache[key] = {"at": time.time(), "ttl": ttl, "payload": payload}
+        ent = {"at": time.time(), "ttl": ttl, "payload": payload}
+        ent["n"] = len(json.dumps(payload).encode("utf-8"))
+        cache[key] = ent
         _cache_prune(cache, time.time())
-        try:
-            with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                json.dump(cache, f)
-        except Exception:
-            pass  # ephemeral filesystem: the in-memory copy still helps
+        # Persist at most once a minute: dumping the whole cache on every
+        # put made each crosscheck pay a full serialization of everything
+        # cached so far. On Render the file is wiped at restart anyway.
+        now = time.time()
+        if now - _last_write >= 60:
+            _last_write = now
+            try:
+                with open(CACHE_FILE, "w", encoding="utf-8") as f:
+                    json.dump(cache, f)
+            except Exception:
+                pass  # ephemeral filesystem: the in-memory copy still helps
 
 
 def tmdb(path, params=None):
