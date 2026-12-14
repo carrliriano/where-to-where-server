@@ -4,6 +4,7 @@
 Endpoints:
   GET /health                   -> {"ok": true, ...}
   GET /search?q=...             -> live TMDB search (any title)
+  GET /person?q=...             -> titles by actor / director (TMDB person credits)
   GET /providers/<type>/<id>    -> live TMDB watch providers, every country
   GET /crosscheck/<type>/<id>   -> Streaming Availability (Movie of the Night)
                                    for the same title, slimmed, so the app can
@@ -228,6 +229,53 @@ def crosscheck(media_type, tmdb_id):
     return payload
 
 
+def person_search(q):
+    """Titles for a person: acting credits plus directing credits.
+
+    Cached like the crosscheck (same byte-bounded cache), 3 days.
+    Each result is a slim title plus "role" ("cast" | "director")
+    and "person" (the matched name), so the client can group by
+    person and label the role.
+    """
+    key = "person/" + " ".join(q.lower().split())
+    hit = _cache_get(key)
+    if hit is not None:
+        out = dict(hit)
+        out["cached"] = True
+        return out
+    data = tmdb("/search/person", {"query": q})
+    people, results, seen = [], [], set()
+    for p in [x for x in data.get("results", []) if x.get("id")][:3]:
+        people.append({
+            "id": p["id"], "name": p.get("name"),
+            "photo": ("https://image.tmdb.org/t/p/w185" + p["profile_path"])
+                     if p.get("profile_path") else None,
+        })
+        cred = tmdb("/person/%d/combined_credits" % p["id"])
+        credits = {}
+        for c in cred.get("cast", []):
+            credits[(c.get("media_type"), c.get("id"))] = ("cast", c)
+        for c in cred.get("crew", []):
+            if c.get("job") == "Director":
+                credits[(c.get("media_type"), c.get("id"))] = ("director", c)
+        for (mt, tid), (role, c) in credits.items():
+            if mt not in ("movie", "tv") or not tid or (mt, tid) in seen:
+                continue
+            seen.add((mt, tid))
+            item = slim(c, mt)
+            item["role"] = role
+            item["person"] = p.get("name")
+            item["_pop"] = c.get("popularity") or 0
+            results.append(item)
+    results.sort(key=lambda r: -r["_pop"])
+    results = results[:24]
+    for r in results:
+        del r["_pop"]
+    out = {"query": q, "people": people, "results": results}
+    _cache_put(key, out, 3 * 24 * 3600)
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, status=200):
         body = json.dumps(obj).encode()
@@ -255,6 +303,12 @@ class Handler(BaseHTTPRequestHandler):
                 results = [slim(r) for r in data.get("results", [])
                            if r.get("media_type") in ("movie", "tv")]
                 self._json({"query": q, "results": results})
+            elif parsed.path == "/person":
+                q = urllib.parse.parse_qs(parsed.query).get("q", [""])[0]
+                if not q:
+                    self._json({"error": "q is required"}, 400)
+                    return
+                self._json(person_search(q))
             elif len(parts) == 3 and parts[0] == "providers" and parts[1] in ("movie", "tv"):
                 data = tmdb(f"/{parts[1]}/{parts[2]}/watch/providers")
                 regions = {}
